@@ -99,6 +99,9 @@ impl GattTransport {
             .await
             .map_err(|e| TransportError::AdapterUnavailable(e.to_string()))?;
 
+        // Entry whose connect is in flight, so a window that lapses mid-connect
+        // isn't reported as "nothing found".
+        let mut connecting: Option<&str> = None;
         let found = tokio::time::timeout(SCAN_TIMEOUT, async {
             loop {
                 let candidates = find_matches(
@@ -112,7 +115,10 @@ impl GattTransport {
                 .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
                 for (p, idx, by_service) in candidates {
                     adapter.stop_scan().await.ok();
-                    match try_candidate(p, devices[idx], by_service, &mut rejected).await {
+                    connecting = Some(devices[idx].name);
+                    let outcome = try_candidate(p, devices[idx], by_service, &mut rejected).await;
+                    connecting = None;
+                    match outcome {
                         Ok(Some(transport)) => return Ok((transport, idx)),
                         Ok(None) => {}
                         Err(e) => last_error = Some(e),
@@ -132,11 +138,7 @@ impl GattTransport {
             Ok(result) => result,
             // The window can lapse mid-pass (SPP paging is slow): surface the
             // candidate failure if there was one, else that nothing matched.
-            Err(_) => Err(
-                last_error.unwrap_or_else(|| TransportError::DeviceNotFound {
-                    nearby: nearby.into_iter().collect(),
-                }),
-            ),
+            Err(_) => Err(scan_timeout_error(last_error, connecting, nearby)),
         }
     }
 
@@ -154,6 +156,21 @@ impl GattTransport {
     pub async fn is_connected(&self) -> bool {
         self.peripheral.is_connected().await.unwrap_or(false)
     }
+}
+
+/// The error for a scan window that lapsed: a candidate's failure if there was
+/// one, else the connect it cut off, else that nothing matched.
+fn scan_timeout_error(
+    last_error: Option<TransportError>,
+    connecting: Option<&str>,
+    nearby: BTreeSet<String>,
+) -> TransportError {
+    last_error.unwrap_or_else(|| match connecting {
+        Some(name) => TransportError::ConnectionFailed(format!("timed out connecting to {name}")),
+        None => TransportError::DeviceNotFound {
+            nearby: nearby.into_iter().collect(),
+        },
+    })
 }
 
 async fn get_adapter() -> Result<Adapter, TransportError> {
@@ -524,6 +541,19 @@ mod tests {
                 .collect(),
             class: None,
         }
+    }
+
+    #[test]
+    fn scan_timeout_mid_connect_is_a_connect_failure_not_not_found() {
+        let nearby = BTreeSet::from(["WH-CH720N".to_string()]);
+        assert!(matches!(
+            scan_timeout_error(None, Some("Bass BP1 Pro"), nearby.clone()),
+            TransportError::ConnectionFailed(msg) if msg.contains("Bass BP1 Pro")
+        ));
+        assert!(matches!(
+            scan_timeout_error(None, None, nearby),
+            TransportError::DeviceNotFound { nearby } if nearby == ["WH-CH720N"]
+        ));
     }
 
     #[test]
